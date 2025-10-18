@@ -10,11 +10,16 @@
 (define-constant err-episode-locked (err u105))
 (define-constant err-invalid-milestone (err u106))
 (define-constant err-referral-not-found (err u107))
+(define-constant err-bundle-not-found (err u108))
+(define-constant err-invalid-bundle (err u109))
+(define-constant err-bundle-already-purchased (err u110))
 
 (define-data-var next-episode-id uint u1)
 (define-data-var total-episodes uint u0)
 (define-data-var referral-bonus-percentage uint u10)
 (define-data-var base-unlock-fee uint u1000000)
+(define-data-var next-bundle-id uint u1)
+(define-data-var total-bundles uint u0)
 
 (define-map episodes uint {
   title: (string-ascii 100),
@@ -42,6 +47,20 @@
 (define-map referrals {referrer: principal, referred: principal} uint)
 
 (define-map milestone-rewards uint uint)
+
+(define-map episode-bundles uint {
+  title: (string-ascii 100),
+  description: (string-ascii 300),
+  episode-ids: (list 10 uint),
+  bundle-price: uint,
+  discount-percentage: uint,
+  creator: principal,
+  created-at: uint,
+  total-purchased: uint,
+  is-active: bool
+})
+
+(define-map bundle-ownership {bundle-id: uint, owner: principal} bool)
 
 (define-private (is-owner)
   (is-eq tx-sender contract-owner)
@@ -199,7 +218,7 @@
 (define-public (set-referral-bonus (percentage uint))
   (begin
     (asserts! (is-owner) err-owner-only)
-    (asserts! (<= percentage u50) (err u108))
+    (asserts! (<= percentage u50) (err u111))
     
     (var-set referral-bonus-percentage percentage)
     (ok percentage)
@@ -251,6 +270,33 @@
   (var-get base-unlock-fee)
 )
 
+(define-read-only (get-episode-bundle (bundle-id uint))
+  (map-get? episode-bundles bundle-id)
+)
+
+(define-read-only (get-bundle-ownership (bundle-id uint) (user principal))
+  (default-to false (map-get? bundle-ownership {bundle-id: bundle-id, owner: user}))
+)
+
+(define-read-only (get-total-bundles)
+  (var-get total-bundles)
+)
+
+(define-read-only (get-next-bundle-id)
+  (var-get next-bundle-id)
+)
+
+(define-read-only (calculate-bundle-savings (bundle-id uint))
+  (let (
+    (bundle (unwrap! (map-get? episode-bundles bundle-id) err-bundle-not-found))
+    (episode-ids (get episode-ids bundle))
+    (total-individual-price (calculate-bundle-total-price episode-ids))
+    (bundle-price (get bundle-price bundle))
+  )
+    (ok (- total-individual-price bundle-price))
+  )
+)
+
 (define-read-only (calculate-unlock-cost (user principal) (episode-id uint))
   (let (
     (episode (unwrap! (map-get? episodes episode-id) err-not-found))
@@ -272,6 +318,126 @@
 
 (define-read-only (get-owner (token-id uint))
   (ok (nft-get-owner? podcast-episode token-id))
+)
+
+(define-public (create-episode-bundle (title (string-ascii 100)) (description (string-ascii 300)) (episode-ids (list 10 uint)) (discount-percentage uint))
+  (let (
+    (bundle-id (var-get next-bundle-id))
+    (current-block stacks-block-height)
+    (total-price (calculate-bundle-total-price episode-ids))
+    (discounted-price (- total-price (/ (* total-price discount-percentage) u100)))
+  )
+    (asserts! (is-owner) err-owner-only)
+    (asserts! (> (len episode-ids) u1) err-invalid-bundle)
+    (asserts! (<= discount-percentage u50) err-invalid-bundle)
+    (asserts! (validate-episode-ids episode-ids) err-invalid-bundle)
+    
+    (map-set episode-bundles bundle-id {
+      title: title,
+      description: description,
+      episode-ids: episode-ids,
+      bundle-price: discounted-price,
+      discount-percentage: discount-percentage,
+      creator: tx-sender,
+      created-at: current-block,
+      total-purchased: u0,
+      is-active: true
+    })
+    
+    (var-set next-bundle-id (+ bundle-id u1))
+    (var-set total-bundles (+ (var-get total-bundles) u1))
+    
+    (ok bundle-id)
+  )
+)
+
+(define-public (purchase-episode-bundle (bundle-id uint) (referral-code (optional (string-ascii 20))))
+  (let (
+    (bundle (unwrap! (map-get? episode-bundles bundle-id) err-bundle-not-found))
+    (bundle-price (get bundle-price bundle))
+    (episode-ids (get episode-ids bundle))
+    (user-milestone (get-user-milestone tx-sender))
+    (episodes-count (len episode-ids))
+  )
+    (asserts! (get is-active bundle) err-bundle-not-found)
+    (asserts! (is-none (map-get? bundle-ownership {bundle-id: bundle-id, owner: tx-sender})) err-bundle-already-purchased)
+    
+    (try! (stx-transfer? bundle-price tx-sender (get creator bundle)))
+    
+    (try! (purchase-bundle-episodes episode-ids))
+    
+    (map-set bundle-ownership {bundle-id: bundle-id, owner: tx-sender} true)
+    
+    (map-set episode-bundles bundle-id 
+      (merge bundle {total-purchased: (+ (get total-purchased bundle) u1)})
+    )
+    
+    (update-user-milestone tx-sender episodes-count)
+    
+    (match referral-code
+      code (match (map-get? referral-codes code)
+        referrer (process-referral-bonus referrer bundle-price)
+        false
+      )
+      false
+    )
+    
+    (ok bundle-id)
+  )
+)
+
+(define-public (set-bundle-status (bundle-id uint) (is-active bool))
+  (let (
+    (bundle (unwrap! (map-get? episode-bundles bundle-id) err-bundle-not-found))
+  )
+    (asserts! (is-owner) err-owner-only)
+    
+    (map-set episode-bundles bundle-id 
+      (merge bundle {is-active: is-active})
+    )
+    
+    (ok true)
+  )
+)
+
+(define-private (calculate-bundle-total-price (episode-ids (list 10 uint)))
+  (fold calculate-episode-price episode-ids u0)
+)
+
+(define-private (calculate-episode-price (episode-id uint) (total uint))
+  (match (map-get? episodes episode-id)
+    episode (+ total (get unlock-fee episode))
+    total
+  )
+)
+
+(define-private (validate-episode-ids (episode-ids (list 10 uint)))
+  (fold validate-single-episode episode-ids true)
+)
+
+(define-private (validate-single-episode (episode-id uint) (valid bool))
+  (and valid (is-some (map-get? episodes episode-id)))
+)
+
+(define-private (purchase-bundle-episodes (episode-ids (list 10 uint)))
+  (fold mint-bundle-episode episode-ids (ok true))
+)
+
+(define-private (mint-bundle-episode (episode-id uint) (result (response bool uint)))
+  (match result
+    success (begin
+      (try! (nft-mint? podcast-episode episode-id tx-sender))
+      (map-set episode-ownership {episode-id: episode-id, owner: tx-sender} true)
+      (match (map-get? episodes episode-id)
+        episode (map-set episodes episode-id 
+          (merge episode {total-unlocked: (+ (get total-unlocked episode) u1)})
+        )
+        false
+      )
+      (ok true)
+    )
+    error (err error)
+  )
 )
 
 (define-public (transfer (token-id uint) (sender principal) (recipient principal))
