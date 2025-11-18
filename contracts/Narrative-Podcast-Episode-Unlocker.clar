@@ -13,6 +13,7 @@
 (define-constant err-bundle-not-found (err u108))
 (define-constant err-invalid-bundle (err u109))
 (define-constant err-bundle-already-purchased (err u110))
+(define-constant err-invalid-rating (err u112))
 
 (define-data-var next-episode-id uint u1)
 (define-data-var total-episodes uint u0)
@@ -47,6 +48,13 @@
 (define-map referrals {referrer: principal, referred: principal} uint)
 
 (define-map milestone-rewards uint uint)
+
+(define-map episode-ratings {episode-id: uint, user: principal} uint)
+
+(define-map episode-rating-stats uint {
+  total-score: uint,
+  rating-count: uint
+})
 
 (define-map episode-bundles uint {
   title: (string-ascii 100),
@@ -189,6 +197,32 @@
   )
 )
 
+(define-public (rate-episode (episode-id uint) (score uint))
+  (let (
+    (episode (unwrap! (map-get? episodes episode-id) err-not-found))
+    (ownership (default-to false (map-get? episode-ownership {episode-id: episode-id, owner: tx-sender})))
+    (stats (default-to {total-score: u0, rating-count: u0} (map-get? episode-rating-stats episode-id)))
+    (previous-rating (map-get? episode-ratings {episode-id: episode-id, user: tx-sender}))
+  )
+    (asserts! ownership err-unauthorized)
+    (asserts! (and (>= score u1) (<= score u5)) err-invalid-rating)
+    (let (
+      (updated-total (match previous-rating
+        old-rating (- (+ (get total-score stats) score) old-rating)
+        (+ (get total-score stats) score)
+      ))
+      (updated-count (match previous-rating
+        old-rating (get rating-count stats)
+        (+ (get rating-count stats) u1)
+      ))
+    )
+      (map-set episode-ratings {episode-id: episode-id, user: tx-sender} score)
+      (map-set episode-rating-stats episode-id {total-score: updated-total, rating-count: updated-count})
+      (ok {total-score: updated-total, rating-count: updated-count})
+    )
+  )
+)
+
 (define-public (create-referral-code (code (string-ascii 20)))
   (begin
     (asserts! (is-none (map-get? referral-codes code)) err-already-exists)
@@ -236,6 +270,13 @@
 
 (define-read-only (get-episode (episode-id uint))
   (map-get? episodes episode-id)
+)
+
+(define-read-only (get-episode-rating (episode-id uint))
+  (match (map-get? episode-rating-stats episode-id)
+    stats (ok {average: (/ (get total-score stats) (get rating-count stats)), count: (get rating-count stats)})
+    (ok {average: u0, count: u0})
+  )
 )
 
 (define-read-only (get-user-stats (user principal))
