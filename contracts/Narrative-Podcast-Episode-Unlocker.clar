@@ -14,6 +14,8 @@
 (define-constant err-invalid-bundle (err u109))
 (define-constant err-bundle-already-purchased (err u110))
 (define-constant err-invalid-rating (err u112))
+(define-constant err-invalid-tip (err u113))
+(define-constant err-self-tip (err u114))
 
 (define-data-var next-episode-id uint u1)
 (define-data-var total-episodes uint u0)
@@ -21,6 +23,7 @@
 (define-data-var base-unlock-fee uint u1000000)
 (define-data-var next-bundle-id uint u1)
 (define-data-var total-bundles uint u0)
+(define-data-var min-tip-amount uint u100000)
 
 (define-map episodes uint {
   title: (string-ascii 100),
@@ -69,6 +72,21 @@
 })
 
 (define-map bundle-ownership {bundle-id: uint, owner: principal} bool)
+
+(define-map episode-tips uint {
+  total-tips: uint,
+  tip-count: uint
+})
+
+(define-map user-tips-given principal {
+  total-amount: uint,
+  tip-count: uint
+})
+
+(define-map creator-tips-received principal {
+  total-amount: uint,
+  tip-count: uint
+})
 
 (define-private (is-owner)
   (is-eq tx-sender contract-owner)
@@ -486,4 +504,61 @@
     (asserts! (or (is-eq tx-sender sender) (is-eq contract-caller sender)) err-unauthorized)
     (nft-transfer? podcast-episode token-id sender recipient)
   )
+)
+
+(define-public (tip-episode (episode-id uint) (amount uint))
+  (let (
+    (episode (unwrap! (map-get? episodes episode-id) err-not-found))
+    (creator (get creator episode))
+    (current-tips (default-to {total-tips: u0, tip-count: u0} (map-get? episode-tips episode-id)))
+    (user-tip-stats (default-to {total-amount: u0, tip-count: u0} (map-get? user-tips-given tx-sender)))
+    (creator-tip-stats (default-to {total-amount: u0, tip-count: u0} (map-get? creator-tips-received creator)))
+  )
+    (asserts! (get is-active episode) err-episode-locked)
+    (asserts! (>= amount (var-get min-tip-amount)) err-invalid-tip)
+    (asserts! (not (is-eq tx-sender creator)) err-self-tip)
+    
+    (try! (stx-transfer? amount tx-sender creator))
+    
+    (map-set episode-tips episode-id {
+      total-tips: (+ (get total-tips current-tips) amount),
+      tip-count: (+ (get tip-count current-tips) u1)
+    })
+    
+    (map-set user-tips-given tx-sender {
+      total-amount: (+ (get total-amount user-tip-stats) amount),
+      tip-count: (+ (get tip-count user-tip-stats) u1)
+    })
+    
+    (map-set creator-tips-received creator {
+      total-amount: (+ (get total-amount creator-tip-stats) amount),
+      tip-count: (+ (get tip-count creator-tip-stats) u1)
+    })
+    
+    (ok {episode-id: episode-id, amount: amount, creator: creator})
+  )
+)
+
+(define-public (set-min-tip-amount (amount uint))
+  (begin
+    (asserts! (is-owner) err-owner-only)
+    (var-set min-tip-amount amount)
+    (ok amount)
+  )
+)
+
+(define-read-only (get-episode-tips (episode-id uint))
+  (default-to {total-tips: u0, tip-count: u0} (map-get? episode-tips episode-id))
+)
+
+(define-read-only (get-user-tips-given (user principal))
+  (default-to {total-amount: u0, tip-count: u0} (map-get? user-tips-given user))
+)
+
+(define-read-only (get-creator-tips-received (creator principal))
+  (default-to {total-amount: u0, tip-count: u0} (map-get? creator-tips-received creator))
+)
+
+(define-read-only (get-min-tip-amount)
+  (var-get min-tip-amount)
 )
